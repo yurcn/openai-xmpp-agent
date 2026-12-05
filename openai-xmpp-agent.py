@@ -10,6 +10,7 @@ import base64
 from urllib.parse import urlparse
 from openai import AsyncOpenAI
 from slixmpp import ClientXMPP
+from pathlib import Path
 
 logging.basicConfig(level=logging.DEBUG)
 
@@ -17,13 +18,14 @@ AUDIO_URL_RE = re.compile(r"https?://\S+\.(m4a|mp3|wav|webm)(\?\S+)?$", re.IGNOR
 IMAGE_URL_RE = re.compile(r"https?://\S+\.(jpg|jpeg|png)(\?\S+)?$", re.IGNORECASE)
 
 class ChatGPTBot(ClientXMPP):
-    def __init__(self, jid, password, model, api_key, prompt_id):
+    def __init__(self, jid, password, model, api_key, instructions):
         super().__init__(jid, password)
         self.register_plugin("xep_0030")
         self.register_plugin("xep_0115")
         self.register_plugin("xep_0085")
+
         self.model = model
-        self.prompt_id = prompt_id
+        self.instructions = instructions
 
         self.add_event_handler("session_start", self.session_start)
         self.add_event_handler("message", self.message)
@@ -157,17 +159,30 @@ class ChatGPTBot(ClientXMPP):
         try:
             resp = await self.aclient.responses.create(
                 model=self.model,
-                prompt={
-                    "id": self.prompt_id,
-                    "variables": {"text": user_input},
-                },
+                instructions=self.instructions,
+                input=[
+                    {
+                        "role": "user",
+                        "content": user_input,
+                    }
+                ],
                 temperature=0,
-                max_output_tokens=1024,
+                max_output_tokens=4096,
+                store=False,
             )
+    
+            if resp.status == "incomplete":
+                logging.warning(
+                    "Incomplete response: %s",
+                    resp.incomplete_details,
+                )
+    
             return (resp.output_text or "").strip()
+    
         except Exception as e:
-            return f"OpenAI error: {str(e)}"
-
+            logging.exception("OpenAI request failed")
+            return f"OpenAI error: {e}"
+    
     async def _typing_pulse(self, to_jid: str, stop_event: asyncio.Event, interval: float = 8.0):
         try:
             m = self.make_message(mto=to_jid, mtype="chat")
@@ -194,24 +209,36 @@ async def main():
     JID = os.getenv("XMPP_JID")
     PASSWORD = os.getenv("XMPP_PASSWORD")
     OPENAI_KEY = os.getenv("OPENAI_API_KEY")
-
     OPENAI_MODEL = os.getenv("OPENAI_MODEL") or "gpt-4.1-mini"
 
-    OPENAI_PROMPT_ID = os.getenv("OPENAI_PROMPT_ID")
+    OPENAI_PROMPT_FILE = os.getenv(
+        "OPENAI_PROMPT_FILE", "/etc/openai/prompt.md"
+    )
 
-    if not all([JID, PASSWORD, OPENAI_KEY, OPENAI_PROMPT_ID]):
+    if not all([JID, PASSWORD, OPENAI_KEY]):
         missing = [k for k, v in {
             "XMPP_JID": JID,
             "XMPP_PASSWORD": PASSWORD,
             "OPENAI_API_KEY": OPENAI_KEY,
-            "OPENAI_PROMPT_ID": OPENAI_PROMPT_ID,
         }.items() if not v]
         raise SystemExit(f"Missing env vars: {', '.join(missing)}")
 
-    xmpp = ChatGPTBot(JID, PASSWORD, OPENAI_MODEL, OPENAI_KEY, OPENAI_PROMPT_ID)
+    try:
+        instructions = Path(OPENAI_PROMPT_FILE).read_text(
+            encoding="utf-8"
+        ).strip()
+    except OSError as e:
+        raise SystemExit(f"Cannot read prompt file: {e}")
+
+    if not instructions:
+        raise SystemExit("Prompt file is empty")
+
+    xmpp = ChatGPTBot(
+        JID, PASSWORD, OPENAI_MODEL, OPENAI_KEY, instructions
+    )
+
     await xmpp.connect()
     await xmpp.disconnected
-
 
 if __name__ == "__main__":
     asyncio.run(main())
